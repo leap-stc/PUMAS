@@ -110,6 +110,7 @@ use micro_pumas_utils, only: &
      pi, &
      omsm, &
      qsmall, &
+     qsmall_emulator, &
      mincld, &
      rhosn, &
      rhoi, &
@@ -2094,15 +2095,17 @@ subroutine micro_pumas_tend ( &
      do k=1,nlev
         call tau_emulated_cloud_rain_interactions(qcic(1:mgncol,k), ncic(1:mgncol,k), &
                                                   qric(1:mgncol,k), nric(1:mgncol,k), &
+                                                  pgam(1:mgncol,k), lamc(1:mgncol,k), &
+                                                  lamr(1:mgncol,k), n0r(1:mgncol,k), &
                                                   rho(1:mgncol,k), lcldm(1:mgncol,k), &
-                                                  precip_frac(1:mgncol,k), mgncol, qsmall, &
+                                                  precip_frac(1:mgncol,k), mgncol, qsmall_emulator, &
                                                   proc_rates%qctend_TAU(1:mgncol,k), &
                                                   proc_rates%qrtend_TAU(1:mgncol,k), &
                                                   proc_rates%nctend_TAU(1:mgncol,k), &
                                                   proc_rates%nrtend_TAU(1:mgncol,k))
 
-        call ML_fixer_calc(mgncol, deltatin, qc(1:mgncol,k), nc(1:mgncol,k), &
-                           qr(1:mgncol,k), nr(1:mgncol,k), &
+        call ML_fixer_calc(mgncol, deltatin, qcic(1:mgncol,k), ncic(1:mgncol,k), &
+                           qric(1:mgncol,k), nric(1:mgncol,k), &
                            proc_rates%qctend_TAU(1:mgncol,k),&
                            proc_rates%nctend_TAU(1:mgncol,k), &
                            proc_rates%qrtend_TAU(1:mgncol,k), &
@@ -2113,17 +2116,19 @@ subroutine micro_pumas_tend ( &
                            proc_rates%QR_fixer(1:mgncol,k), &
                            proc_rates%NR_fixer(1:mgncol,k))
 
-        ! PUMAS expects prc and nprc1 (cloud rates) are positive
-        prc(1:mgncol,k)= -proc_rates%qctend_TAU(1:mgncol,k)
-        nprc1(1:mgncol,k)= -proc_rates%nctend_TAU(1:mgncol,k)
+        ! PUMAS expects prc and nprc1 (cloud rates) are positive and grid-box averaged
+        do i=1,mgncol
+           prc(i,k)= -proc_rates%qctend_TAU(i,k)*lcldm(i,k)
+           nprc1(i,k)= -proc_rates%nctend_TAU(i,k)*lcldm(i,k)
+        end do
 
         ! PUMAS expects nprc to be positive. Negative nrtend_TAU is from self
-        ! collection, so put it into nragg
+        ! collection, so put it into nragg. Also make it all precip-averaged
         do i=1,mgncol
            if (proc_rates%nrtend_TAU(i,k).gt.0._r8) then
-              nprc(i,k)= proc_rates%nrtend_TAU(i,k)
+              nprc(i,k)= proc_rates%nrtend_TAU(i,k)*precip_frac(i,k)
            else
-              nragg(i,k)= proc_rates%nrtend_TAU(i,k)
+              nragg(i,k)= proc_rates%nrtend_TAU(i,k)*precip_frac(i,k)
            end if
         end do
 
