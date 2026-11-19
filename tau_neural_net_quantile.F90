@@ -2,19 +2,21 @@ module tau_neural_net_quantile
 
     use pumas_kinds,   only: r8=>kind_r8
 
-    use module_neural_net, only : Dense, init_neural_net, load_quantile_scale_values
-    use module_neural_net, only : quantile_transform, quantile_inv_transform, neural_net_predict
+    use module_neural_net, only : load_quantile_scale_values
+    use module_neural_net, only : quantile_transform, quantile_inv_transform
+    use module_neural_net, only : init_neural_net_ftorch, neural_net_predict_ftorch
+    use FTorch_cesm_interface, only : torch_model
     use tester, only : write_test_values
 
     implicit none
     integer, parameter, public :: i8 = selected_int_kind(18)
     integer, parameter :: num_inputs = 9
     integer, parameter :: num_outputs = 3
-    integer, parameter :: batch_size = 1
 
-    ! Neural networks and scale values saved within the scope of the module.
+    ! Neural network and scale values saved within the scope of the module.
     ! Need to call initialize_tau_emulators to load weights and tables from disk.
-    type(Dense), allocatable, save :: q_all(:)
+    ! The quantile network is a TorchScript (.pt) file run through FTorch.
+    type(torch_model), save :: q_all_ftorch
     real(r8), dimension(:, :), allocatable, save :: input_scale_values
     real(r8), dimension(:, :), allocatable, save :: output_scale_values
 contains
@@ -36,7 +38,7 @@ contains
         write(iulog,*) "emulated filepath is ", stochastic_emulated_filename_quantile
         write(iulog,*) "input filepath is ", stochastic_emulated_filename_input_scale
         write(iulog,*) "output filepath is ", stochastic_emulated_filename_output_scale
-        call init_neural_net(trim(stochastic_emulated_filename_quantile), batch_size, q_all, iulog, errstring)
+        call init_neural_net_ftorch(trim(stochastic_emulated_filename_quantile), q_all_ftorch, iulog, errstring)
         if (trim(errstring) /= '') return
         write(iulog,*) "End loading neural nets"
         ! Load the scale values from a csv file.
@@ -73,43 +75,48 @@ contains
         real(r8), dimension(mgncol), intent(in) :: qc, qr, nc, nr, pgam, lamc, n0r, lamr, rho, lcldm, precip_frac
         real(r8), intent(in) :: q_small
         real(r8), dimension(mgncol), intent(out) :: qc_tend, qr_tend, nc_tend, nr_tend
-        integer(i8) :: i, j
-        real(r8), dimension(batch_size, num_inputs) :: nn_inputs, nn_quantile_inputs
-        real(r8), dimension(batch_size, num_outputs) :: nn_quantile_outputs, nn_outputs
-        real(r8), parameter :: dt = 1800.0
-        character(len=128) :: filename
+        integer(i8) :: i
+        integer :: n_active
+        integer, dimension(mgncol) :: active
+        real(r8), dimension(:, :), allocatable :: batch_inputs, batch_quantile_inputs
+        real(r8), dimension(:, :), allocatable :: batch_quantile_outputs, batch_outputs
 
+        ! All cells with cloud water go through the network together in one FTorch call.
+        qc_tend = 0._r8
+        qr_tend = 0._r8
+        nc_tend = 0._r8
+        nr_tend = 0._r8
+        n_active = 0
         do i = 1, mgncol
             if (qc(i) >= q_small) then
-                nn_inputs(1, 1) = qc(i)
-                nn_inputs(1, 2) = qr(i)
-                nn_inputs(1, 3) = nc(i)
-                nn_inputs(1, 4) = nr(i)
-                nn_inputs(1, 5) = pgam(i)
-                nn_inputs(1, 6) = lamc(i)
-                nn_inputs(1, 7) = lamr(i)
-                nn_inputs(1, 8) = n0r(i)
-                nn_inputs(1, 9) = rho(i)
-                ! nn_inputs(1, 6) = precip_frac(i)
-                ! nn_inputs(1, 7) = lcldm(i)
-
-                call quantile_transform(nn_inputs, input_scale_values, nn_quantile_inputs)
-
-                call neural_net_predict(nn_quantile_inputs, q_all, nn_quantile_outputs)
-
-                call quantile_inv_transform(nn_quantile_outputs, output_scale_values, nn_outputs)
-
-                qc_tend(i) = nn_outputs(1, 1)
-                qr_tend(i) = -qc_tend(i)
-                nc_tend(i) = nn_outputs(1, 2)
-                nr_tend(i) = nn_outputs(1, 3)
-            else
-                qc_tend(i) = 0._r8
-                qr_tend(i) = 0._r8
-                nc_tend(i) = 0._r8
-                nr_tend(i) = 0._r8
+                n_active = n_active + 1
+                active(n_active) = int(i)
             end if
         end do
+        if (n_active == 0) return
+        allocate(batch_inputs(n_active, num_inputs), batch_quantile_inputs(n_active, num_inputs))
+        allocate(batch_quantile_outputs(n_active, num_outputs), batch_outputs(n_active, num_outputs))
+        batch_inputs(:, 1) = qc(active(1:n_active))
+        batch_inputs(:, 2) = qr(active(1:n_active))
+        batch_inputs(:, 3) = nc(active(1:n_active))
+        batch_inputs(:, 4) = nr(active(1:n_active))
+        batch_inputs(:, 5) = pgam(active(1:n_active))
+        batch_inputs(:, 6) = lamc(active(1:n_active))
+        batch_inputs(:, 7) = lamr(active(1:n_active))
+        batch_inputs(:, 8) = n0r(active(1:n_active))
+        batch_inputs(:, 9) = rho(active(1:n_active))
+
+        call quantile_transform(batch_inputs, input_scale_values, batch_quantile_inputs)
+
+        call neural_net_predict_ftorch(batch_quantile_inputs, q_all_ftorch, batch_quantile_outputs)
+
+        call quantile_inv_transform(batch_quantile_outputs, output_scale_values, batch_outputs)
+
+        qc_tend(active(1:n_active)) = batch_outputs(:, 1)
+        qr_tend(active(1:n_active)) = -batch_outputs(:, 1)
+        nc_tend(active(1:n_active)) = batch_outputs(:, 2)
+        nr_tend(active(1:n_active)) = batch_outputs(:, 3)
+        deallocate(batch_inputs, batch_quantile_inputs, batch_quantile_outputs, batch_outputs)
 
     end subroutine tau_emulated_cloud_rain_interactions
 end module tau_neural_net_quantile

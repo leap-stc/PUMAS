@@ -1,243 +1,15 @@
 module module_neural_net
     use netcdf
     use pumas_kinds, only: r8=>kind_r8
+    use, intrinsic :: iso_fortran_env, only : real32
+    ! TorchScript (.pt) networks are evaluated through FTorch, as for the YOG scheme.
+    ! Without USE_FTORCH the interface provides stubs that abort if called.
+    use FTorch_cesm_interface, only : torch_kCPU, torch_tensor, torch_model, torch_tensor_from_array
+    use FTorch_cesm_interface, only : torch_model_load, torch_model_forward, torch_delete
 
     implicit none
-    type Dense
-        integer :: input_size
-        integer :: output_size
-        integer :: batch_size
-        integer :: activation
-        real(kind=r8), allocatable :: weights(:, :)
-        real(kind=r8), allocatable :: bias(:)
-    end type Dense
-
-    type DenseData
-        real(kind=r8), allocatable :: input(:, :)
-        real(kind=r8), allocatable :: output(:, :)
-    end type DenseData
 
 contains
-
-    subroutine apply_dense(input, layer, output)
-        ! Description: Pass a set of input data through a single dense layer and nonlinear activation function
-        !
-        ! Inputs:
-        ! layer (input): a single Dense object
-        ! input (input): a 2D array where the rows are different examples and
-        !   the columns are different model inputs
-        !
-        ! Output:
-        ! output: output of the dense layer as a 2D array with shape (number of inputs, number of neurons)
-        real(kind=r8), dimension(:, :), intent(in) :: input
-        type(Dense), intent(in) :: layer
-        real(kind=r8), dimension(size(input, 1), layer%output_size), intent(out) :: output
-        real(kind=r8), dimension(size(input, 1), layer%output_size) :: dense_output
-        integer :: i, j, num_examples
-        real(kind=r8) :: alpha, beta
-        external :: dgemm
-        alpha = 1_r8
-        beta = 1_r8
-        dense_output = 0_r8
-        output = 0_r8
-        num_examples = size(input, 1)
-        call dgemm('n', 'n', num_examples, layer%output_size, layer%input_size, &
-            alpha, input, num_examples, layer%weights, layer%input_size, beta, dense_output, num_examples)
-        do i=1, num_examples
-            do j=1, layer%output_size
-                dense_output(i, j) = dense_output(i, j) + layer%bias(j)
-            end do
-        end do
-        call apply_activation(dense_output, layer%activation, output)
-    end subroutine apply_dense
-
-    subroutine apply_activation(input, activation_type, output)
-        ! Description: Apply a nonlinear activation function to a given array of input values.
-        !
-        ! Inputs:
-        ! input: A 2D array
-        ! activation_type: string describing which activation is being applied. If the activation
-        !       type does not match any of the available options, the linear activation is applied.
-        !       Currently supported activations are:
-        !           relu
-        !           elu
-        !           selu
-        !           sigmoid
-        !           tanh
-        !           softmax
-        !           linear
-        ! Output:
-        ! output: Array of the same dimensions as input with the nonlinear activation applied.
-        real(kind=r8), dimension(:, :), intent(in) :: input
-        integer, intent(in) :: activation_type
-        real(kind=r8), dimension(size(input, 1), size(input, 2)), intent(out) :: output
-
-        real(kind=r8), dimension(size(input, 1)) :: softmax_sum
-        real(kind=r8), parameter :: selu_alpha = 1.6732_r8
-        real(kind=r8), parameter :: selu_lambda = 1.0507_r8
-        real(kind=r8), parameter :: zero = 0.0_r8
-        integer :: i, j
-        select case (activation_type)
-            case (0)
-                output = input
-            case (1)
-                do i=1,size(input, 1)
-                    do j=1, size(input,2)
-                        output(i, j) = dmax1(input(i, j), zero)
-                    end do
-                end do
-            case (2)
-                output = 1.0_r8 / (1.0_r8 + dexp(-input))
-            case (3)
-                do i=1,size(input, 1)
-                    do j=1, size(input,2)
-                        if (input(i, j) >= 0) then
-                            output(i, j) = input(i, j)
-                        else
-                            output(i, j) = dexp(input(i, j))-1.0_r8
-                        end if
-                    end do
-                end do
-            case (4)
-                do i=1,size(input, 1)
-                    do j=1, size(input,2)
-                        if (input(i, j) >= 0) then
-                            output(i, j) = input(i, j)
-                        else
-                            output(i, j) = selu_lambda * ( selu_alpha * dexp(input(i, j)) - selu_alpha)
-                        end if
-                    end do
-                end do
-            case (5)
-                output = tanh(input)
-            case (6)
-                softmax_sum = sum(dexp(input), dim=2)
-                do i=1, size(input, 1)
-                    do j=1, size(input, 2)
-                        output(i, j) = dexp(input(i, j)) / softmax_sum(i)
-                    end do
-                end do
-            case default
-                output = input
-        end select
-    end subroutine apply_activation
-
-    subroutine init_neural_net(filename, batch_size, neural_net_model, iulog, errstring)
-        ! init_neuralnet
-        ! Description: Loads dense neural network weights from a netCDF file and builds an array of
-        ! Dense types from the weights and activations.
-        !
-        ! Input:
-        ! filename: Full path to the netCDF file
-        ! batch_size: number of items in single batch. Used to set intermediate array sizes.
-        !
-        ! Output:
-        ! neural_net_model (output): array of Dense layers composing a densely connected neural network
-        !
-        character(len=*), intent(in) :: filename
-        integer, intent(in) :: batch_size
-        type(Dense), allocatable, intent(out) :: neural_net_model(:)
-        integer,          intent(in)  :: iulog
-        character(128),   intent(out) :: errstring  ! output status (non-blank for error return)
-
-        integer :: ncid, num_layers_id, num_layers
-        integer :: layer_names_var_id, i, layer_in_dimid, layer_out_dimid
-        integer :: layer_in_dim, layer_out_dim
-        integer :: layer_weight_var_id
-        integer :: layer_bias_var_id
-
-        character (len=8), allocatable :: layer_names(:)
-        character (len=10) :: num_layers_dim_name = "num_layers"
-        character (len=11) :: layer_name_var = "layer_names"
-        character (len=11) :: layer_in_dim_name
-        character (len=12) :: layer_out_dim_name
-        character (len=10) :: activation_name
-        real (kind=r8), allocatable :: temp_weights(:, :)
-
-        errstring = ''
-
-        ! Open netCDF file
-        call check(nf90_open(filename, nf90_nowrite, ncid),errstring)
-        if (trim(errstring) /= '') return
-        ! Get the number of layers in the neural network
-        call check(nf90_inq_dimid(ncid, num_layers_dim_name, num_layers_id),errstring)
-        if (trim(errstring) /= '') return
-        call check(nf90_inquire_dimension(ncid, num_layers_id, &
-                                          num_layers_dim_name, num_layers),errstring)
-        if (trim(errstring) /= '') return
-        call check(nf90_inq_varid(ncid, layer_name_var, layer_names_var_id),errstring)
-        if (trim(errstring) /= '') return
-        allocate(layer_names(num_layers))
-        call check(nf90_get_var(ncid, layer_names_var_id, layer_names),errstring)
-        if (trim(errstring) /= '') return
-        write(iulog,*) "load neural network " // filename
-        allocate(neural_net_model(1:num_layers))
-        ! Loop through each layer and load the weights, bias term, and activation function
-        do i=1, num_layers
-            layer_in_dim_name = trim(layer_names(i)) // "_in"
-            layer_out_dim_name = trim(layer_names(i)) // "_out"
-            layer_in_dimid = -1
-            ! Get layer input and output dimensions
-            call check(nf90_inq_dimid(ncid, trim(layer_in_dim_name), layer_in_dimid),errstring)
-            if (trim(errstring) /= '') return
-            call check(nf90_inquire_dimension(ncid, layer_in_dimid, layer_in_dim_name, layer_in_dim),errstring)
-            if (trim(errstring) /= '') return
-            call check(nf90_inq_dimid(ncid, trim(layer_out_dim_name), layer_out_dimid),errstring)
-            if (trim(errstring) /= '') return
-            call check(nf90_inquire_dimension(ncid, layer_out_dimid, layer_out_dim_name, layer_out_dim),errstring)
-            if (trim(errstring) /= '') return
-            call check(nf90_inq_varid(ncid, trim(layer_names(i)) // "_weights", &
-                                      layer_weight_var_id),errstring)
-            if (trim(errstring) /= '') return
-            call check(nf90_inq_varid(ncid, trim(layer_names(i)) // "_bias", &
-                                      layer_bias_var_id),errstring)
-            if (trim(errstring) /= '') return
-            neural_net_model(i)%input_size = layer_in_dim
-            neural_net_model(i)%output_size = layer_out_dim
-            neural_net_model(i)%batch_size = batch_size
-            ! Fortran loads 2D arrays in the opposite order from Python/C, so I
-            ! first load the data into a temporary array and then apply the
-            ! transpose operation to copy the weights into the Dense layer
-            allocate(neural_net_model(i)%weights(layer_in_dim, layer_out_dim))
-            allocate(temp_weights(layer_out_dim, layer_in_dim))
-
-            call check(nf90_get_var(ncid, layer_weight_var_id, &
-                                    temp_weights),errstring)
-            if (trim(errstring) /= '') return
-            neural_net_model(i)%weights = transpose(temp_weights)
-            deallocate(temp_weights)
-            ! Load the bias weights
-            allocate(neural_net_model(i)%bias(layer_out_dim))
-            call check(nf90_get_var(ncid, layer_bias_var_id, &
-                                    neural_net_model(i)%bias),errstring)
-            if (trim(errstring) /= '') return
-            ! Get the name of the activation function, which is stored as an attribute of the weights variable
-            call check(nf90_get_att(ncid, layer_weight_var_id, "activation", &
-                                    activation_name),errstring)
-            if (trim(errstring) /= '') return
-            select case (trim(activation_name))
-                case ("linear")
-                    neural_net_model(i)%activation = 0
-                case ("relu")
-                    neural_net_model(i)%activation = 1
-                case ("sigmoid")
-                    neural_net_model(i)%activation = 2
-                case ("elu")
-                    neural_net_model(i)%activation = 3
-                case ("selu")
-                    neural_net_model(i)%activation = 4
-                case ("tanh")
-                    neural_net_model(i)%activation = 5
-                case ("softmax")
-                    neural_net_model(i)%activation = 6
-                case default
-                    neural_net_model(i)%activation = 7
-            end select
-        end do
-        call check(nf90_close(ncid),errstring)
-        if (trim(errstring) /= '') return
-
-    end subroutine init_neural_net
 
     subroutine load_quantile_scale_values(filename, scale_values, iulog, errstring)
         character(len = *), intent(in) :: filename
@@ -405,55 +177,55 @@ contains
         end do
     end subroutine quantile_inv_transform
 
-    subroutine neural_net_predict(input, neural_net_model, prediction)
-        ! neural_net_predict
-        ! Description: generate prediction from neural network model for an arbitrary set of input values
+    subroutine init_neural_net_ftorch(filename, model_ftorch, iulog, errstring)
+        ! init_neural_net_ftorch
+        ! Description: Loads a TorchScript neural network (.pt file) with FTorch.
+        !
+        ! Input:
+        ! filename: Full path to the TorchScript file
+        !
+        ! Output:
+        ! model_ftorch: FTorch model handle
+        character(len=*),  intent(in)    :: filename
+        type(torch_model), intent(inout) :: model_ftorch
+        integer,           intent(in)    :: iulog
+        character(128),    intent(out)   :: errstring  ! output status (non-blank for error return)
+
+        errstring = ''
+        write(iulog,*) "load neural network with FTorch " // filename
+        call torch_model_load(model_ftorch, trim(filename), torch_kCPU)
+    end subroutine init_neural_net_ftorch
+
+    subroutine neural_net_predict_ftorch(input, model_ftorch, prediction)
+        ! neural_net_predict_ftorch
+        ! Description: generate predictions for all rows of input with one FTorch forward pass.
+        ! The TorchScript network works in single precision.
         !
         ! Args:
         ! input (input): 2D array of input values. Each row is a separate instance and each column is a model input.
-        ! neural_net_model (input): Array of type(Dense) objects
+        ! model_ftorch (input): FTorch model loaded by init_neural_net_ftorch
         ! prediction (output): The prediction of the neural network as a 2D array of dimension (examples, outputs)
-        real(kind=r8), intent(in) :: input(:, :)
-        type(Dense), intent(in) :: neural_net_model(:)
-        real(kind=r8), intent(out) :: prediction(size(input, 1), neural_net_model(size(neural_net_model))%output_size)
-        integer :: bi, i, j, num_layers
-        integer :: batch_size
-        integer :: input_size
-        integer :: batch_index_size
-        integer, allocatable :: batch_indices(:)
-        type(DenseData) :: neural_net_data(size(neural_net_model))
-        input_size = size(input, 1)
-        num_layers = size(neural_net_model)
-        batch_size = neural_net_model(1)%batch_size
-        batch_index_size = input_size / batch_size
-        allocate(batch_indices(batch_index_size))
-        i = 1
-        do bi=batch_size, input_size, batch_size
-            batch_indices(i) = bi
-            i = i + 1
-        end do
-        do j=1, num_layers
-            allocate(neural_net_data(j)%input(batch_size, neural_net_model(j)%input_size))
-            allocate(neural_net_data(j)%output(batch_size, neural_net_model(j)%output_size))
-        end do
-        batch_indices(batch_index_size) = input_size
-        do bi=1, batch_index_size
-            neural_net_data(1)%input = input(batch_indices(bi)-batch_size+1:batch_indices(bi), :)
-            do i=1, num_layers - 1
-                call apply_dense(neural_net_data(i)%input, neural_net_model(i), neural_net_data(i)%output)
-                neural_net_data(i + 1)%input = neural_net_data(i)%output
-            end do
-            call apply_dense(neural_net_data(num_layers)%input, neural_net_model(num_layers), &
-                             neural_net_data(num_layers)%output)
-            prediction(batch_indices(bi)-batch_size + 1:batch_indices(bi), :) = &
-                    neural_net_data(num_layers)%output
-        end do
-        do j=1, num_layers
-            deallocate(neural_net_data(j)%input)
-            deallocate(neural_net_data(j)%output)
-        end do
-        deallocate(batch_indices)
-    end subroutine neural_net_predict
+        real(kind=r8),     intent(in)  :: input(:, :)
+        type(torch_model), intent(in)  :: model_ftorch
+        real(kind=r8),     intent(out) :: prediction(:, :)
+
+        real(real32), allocatable, target :: in_data(:, :), out_data(:, :)
+        type(torch_tensor), dimension(1) :: in_tensor, out_tensor
+        integer :: layout(2)
+
+        allocate(in_data(size(input, 1), size(input, 2)))
+        allocate(out_data(size(prediction, 1), size(prediction, 2)))
+        in_data = real(input, real32)
+        ! Same index order in Fortran and Torch: tensor shape is (examples, inputs)
+        layout = [1, 2]
+        call torch_tensor_from_array(in_tensor(1), in_data, layout, torch_kCPU)
+        call torch_tensor_from_array(out_tensor(1), out_data, layout, torch_kCPU)
+        call torch_model_forward(model_ftorch, in_tensor, out_tensor)
+        prediction = real(out_data, r8)
+        call torch_delete(in_tensor(1))
+        call torch_delete(out_tensor(1))
+        deallocate(in_data, out_data)
+    end subroutine neural_net_predict_ftorch
 
     subroutine standard_scaler_transform(input_data, scale_values, transformed_data, errstring)
         ! Perform z-score normalization of input_data table. Equivalent to scikit-learn StandardScaler.
